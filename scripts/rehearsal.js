@@ -26,6 +26,11 @@ export function compile(root) {
   run('gcc', [...common, provider, '-lcrypto', '-o', 'legacy.so'], root);
   run('gcc', [...common, '-DCANDIDATE', provider, '-lcrypto', '-o', 'candidate.so'], root);
   run('gcc', ['-O0', '-Wall', '-Wextra', '-Werror', join(SOURCE, 'rehearsal.c'), '-ldl', '-o', 'rehearsal'], root);
+  run('gcc', ['-O0', '-Wall', '-Wextra', '-Werror', join(SOURCE, 'volume-recorder.c'), '-ldl', '-o', 'volume-recorder'], root);
+}
+
+export function compileVolumeRecorder(root) {
+  run('gcc', ['-O0', '-Wall', '-Wextra', '-Werror', join(SOURCE, 'volume-recorder.c'), '-ldl', '-o', 'volume-recorder'], root);
 }
 
 export function cli(...args) {
@@ -52,4 +57,27 @@ export async function collect(root, mode, runId = mode) {
 export async function prepare(root, mode, runId = mode) {
   const input = await collect(root, mode, runId);
   return { ...input, ...cli('assemble', input.session, join(root, runId + '-bundle')) };
+}
+
+export async function collectVolumes(root, runId = 'volume-cross') {
+  compileVolumeRecorder(root);
+  const caseDir = await mkdir(join(root, runId + '-case'), { recursive: true });
+  const primary = join(root, runId + '-volumes', 'primary');
+  const mirror = join(root, runId + '-volumes', 'mirror');
+  await mkdir(primary, { recursive: true });
+  await mkdir(mirror, { recursive: true });
+  const policy = JSON.parse(await readFile(join(SOURCE, 'policy.json'), 'utf8'));
+  const images = [];
+  for (const alias of ['legacy', 'candidate']) {
+    const bytes = await readFile(join(root, alias + '.so'));
+    await writeFile(join(caseDir, alias + '.so'), bytes);
+    images.push({ alias, role: alias, path: alias + '.so' });
+  }
+  await writeFile(join(caseDir, 'policy.json'), JSON.stringify(policy, null, 2) + '\n');
+  const caseFile = join(caseDir, 'volume-case.json');
+  await writeFile(caseFile, JSON.stringify({ schema: 1, run: runId, images, policy }, null, 2) + '\n');
+  run(join(root, 'volume-recorder'), [runId, 'cross', primary, mirror], root);
+  const volumes = [join(primary, 'vol-0001.tsv'), join(primary, 'vol-0002.tsv')];
+  const mirrorVolumes = [join(mirror, 'vol-0001.tsv'), join(mirror, 'vol-0002.tsv')];
+  return { caseFile, caseDir, primary, mirror, volumes, mirrorVolumes };
 }

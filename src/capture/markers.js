@@ -5,7 +5,14 @@ const MARKER_LIMIT = 12 * 1024 * 1024;
 const DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const TID_MAX = 0x7fffffff;
 
+export const MARKER_HEADER = 'CIPHER-MARKERS\t1';
+
 function number(text, name, maximum = TID_MAX) {
+  check(/^[1-9][0-9]{0,9}$/.test(text), name + ' 格式无效');
+  return integer(Number(text), name, 1, maximum);
+}
+
+export function markerNumber(text, name, maximum = TID_MAX) {
   check(/^[1-9][0-9]{0,9}$/.test(text), name + ' 格式无效');
   return integer(Number(text), name, 1, maximum);
 }
@@ -25,7 +32,7 @@ function loggedRange(args, images) {
   return { id, start, end, offset, image: alias === '-' ? null : images.get(alias) };
 }
 
-function eventPayload(op, args, images) {
+export function decodeMarkerRow(op, args, images) {
   switch (op) {
     case 'OPEN':
       command(op, args, 1);
@@ -80,7 +87,7 @@ export function unpackMarkers(bytes, images) {
     throw new InputError('执行标记编码无效', { cause });
   }
   const rows = data.slice(0, -1).split('\n');
-  check(rows[0] === 'CIPHER-MARKERS\t1', '不支持的执行标记格式');
+  check(rows[0] === MARKER_HEADER, '不支持的执行标记格式');
   const events = [];
   let completed = false;
   for (let index = 1; index < rows.length; index += 1) {
@@ -90,13 +97,13 @@ export function unpackMarkers(bytes, images) {
       const [op, ns, pid, ...args] = row.split('\t');
       if (op === 'COMPLETE') {
         check(index === rows.length - 1 && pid === undefined, '完成标记后存在多余数据');
-        check(number(ns, '标记总数', 75000) === events.length, '执行标记计数不匹配');
+        check(markerNumber(ns, '标记总数', 75000) === events.length, '执行标记计数不匹配');
         completed = true;
         continue;
       }
       address(ns, '单调时钟');
       events.push({
-        ...eventPayload(op, args, images),
+        ...decodeMarkerRow(op, args, images),
         seq: index,
         ns,
         pid: number(pid, '进程号'),

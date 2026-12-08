@@ -1,26 +1,24 @@
-import { createHash } from 'node:crypto';
 import { mkdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { AuditPolicy } from '../audit/policy.js';
 import {
   check, enclosedFile, fields, identifier, list, parseJson, readBounded, sha256, unique,
 } from '../contracts.js';
-import { ProcessEpisodes } from '../runtime/address-space.js';
 import { loadElf } from '../runtime/elf-image.js';
 import { unpackMarkers, MARKER_LIMIT } from './markers.js';
-import { readTrace, TRACE_LIMIT } from './stream.js';
+import { encodeTraceBytes } from './encode-trace.js';
 
 const MAX_IMAGE = 32 * 1024 * 1024;
 const MAX_TOTAL_IMAGES = 96 * 1024 * 1024;
 
-function imageSpec(row) {
+export function imageSpec(row) {
   fields(row, ['alias', 'role', 'path']);
   identifier(row.alias, '执行件别名');
   identifier(row.role, '执行件角色');
   return row;
 }
 
-async function inspectImages(root, specs) {
+export async function inspectImages(root, specs) {
   unique(specs, item => item.alias, '执行件别名');
   const images = [];
   let total = 0;
@@ -41,28 +39,6 @@ async function inspectImages(root, specs) {
   return images;
 }
 
-function encodeTrace(run, events) {
-  const lines = [{ kind: 'header', version: 1, run, machine: 'x86_64', clock: 'monotonic-ns', pageSize: 4096 }, ...events];
-  const hasher = createHash('sha256');
-  const binary = [];
-  let size = 0;
-  for (const event of lines) {
-    const line = Buffer.from(JSON.stringify(event) + '\n');
-    size += line.length;
-    check(size <= TRACE_LIMIT, '规范化采集超限');
-    hasher.update(line);
-    binary.push(line);
-  }
-  binary.push(Buffer.from(JSON.stringify({ kind: 'seal', events: events.length, sha256: hasher.digest('hex') }) + '\n'));
-  const bytes = Buffer.concat(binary);
-  const trace = readTrace(bytes);
-  const processes = new ProcessEpisodes();
-  for (const event of trace.events) {
-    processes.observe(event);
-  }
-  return bytes;
-}
-
 export async function assemble(sessionPath, output) {
   const request = resolve(sessionPath);
   const destination = resolve(output);
@@ -77,7 +53,7 @@ export async function assemble(sessionPath, output) {
   const aliases = new Map(images.map(({ alias, record }) => [alias, record.identity]));
   const markers = await readBounded(await enclosedFile(source, session.markers), MARKER_LIMIT);
   const events = unpackMarkers(markers, aliases);
-  const trace = encodeTrace(session.run, events);
+  const trace = encodeTraceBytes(session.run, events);
   const manifest = {
     schema: 1,
     trace: 'capture.ndjson',

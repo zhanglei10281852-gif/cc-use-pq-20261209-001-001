@@ -105,8 +105,130 @@ function stageRecord(row, maxSeq) {
   return row;
 }
 
+const VOLUME_PROOFS = new Set(['root', 'overlap-declared', 'overlap-detected', 'adjacent-declared']);
+const VOLUME_STATUSES = new Set(['complete', 'prefix', 'gap', 'root-missing']);
+
+function volumeSha(value) {
+  digest(value);
+  return value;
+}
+
+function volumeBasisRow(row) {
+  fields(row, ['ordinal', 'sha256', 'eventRows', 'appended', 'overlapRemoved', 'proof']);
+  integer(row.ordinal, '卷号', 1, 10000);
+  volumeSha(row.sha256);
+  integer(row.eventRows, '卷事件行数', 0, MAX_EVENTS);
+  integer(row.appended, '实际并入事件数', 0, MAX_EVENTS);
+  integer(row.overlapRemoved, '重叠去重条数', 0, MAX_EVENTS);
+  check(VOLUME_PROOFS.has(row.proof), '卷衔接证明无效');
+  return row;
+}
+
+function volumeBoundaryRow(row) {
+  fields(row, ['from', 'to', 'proof', 'overlapRemoved', 'appendFirstSeq']);
+  integer(row.from, '前卷号', 1, 10000);
+  integer(row.to, '后卷号', 1, 10000);
+  check(row.to === row.from + 1, '卷衔接序号不连续');
+  check(row.proof !== 'root' && VOLUME_PROOFS.has(row.proof), '卷边界证明无效');
+  integer(row.overlapRemoved, '重叠去重条数', 0, MAX_EVENTS);
+  integer(row.appendFirstSeq, '后卷首条并入序号', 1, MAX_EVENTS);
+  return row;
+}
+
+function volumeExcludedRow(row) {
+  fields(row, ['ordinal', 'sha256', 'reason']);
+  integer(row.ordinal, '未采用卷号', 1, 10000);
+  volumeSha(row.sha256);
+  check(typeof row.reason === 'string' && /^[a-z0-9-]{3,64}$/.test(row.reason), '卷排除原因无效');
+  return row;
+}
+
+function probeRef(value, maxSeq) {
+  fields(value, ['seq', 'pc', 'tid', 'category', 'status'], ['mapId', 'image', 'role']);
+  integer(value.seq, '探针序号', 1, maxSeq);
+  address(value.pc, '探针地址');
+  integer(value.tid, '线程号', 1, 0x7fffffff);
+  identifier(value.category, '证据类别');
+  identifier(value.status, '地址归属结果');
+  if (value.mapId !== undefined) {
+    identifier(value.mapId, '地址映射');
+  }
+  if (value.image !== undefined) {
+    buildId(value.image);
+  }
+  if (value.role !== undefined) {
+    identifier(value.role, '执行件角色');
+  }
+  return value;
+}
+
+function pendingRow(value, maxSeq) {
+  fields(value, ['process', 'instance', 'tid', 'phase', 'episode', 'firstSeq', 'reasons', 'lastProbe']);
+  identifier(value.process, '进程角色');
+  identifier(value.instance, '进程实例');
+  integer(value.tid, '线程号', 1, 0x7fffffff);
+  identifier(value.phase, '业务阶段');
+  identifier(value.episode, '阶段实例');
+  integer(value.firstSeq, '阶段起始序号', 1, maxSeq);
+  list(value.reasons, '待接续原因', reason => identifier(reason, '判定原因'), 32);
+  if (value.lastProbe !== null) {
+    probeRef(value.lastProbe, maxSeq);
+  }
+  return value;
+}
+
+function crossRow(value, maxSeq) {
+  fields(value, ['boundary', 'from', 'to', 'proof', 'total', 'samples']);
+  check(typeof value.boundary === 'string' && /^\d+->\d+$/.test(value.boundary), '跨卷边界标记无效');
+  integer(value.from, '前卷号', 1, 10000);
+  integer(value.to, '后卷号', 1, 10000);
+  check(VOLUME_PROOFS.has(value.proof), '跨卷衔接证明无效');
+  integer(value.total, '跨卷探针数', 0, MAX_EVENTS);
+  const samples = list(value.samples, '跨卷探针证据', row => probeRef(row, maxSeq), 32);
+  unique(samples, item => item.seq, '跨卷探针序号');
+  return value;
+}
+
+const DESCRIPTOR_KEYS = [
+  'schema', 'mode', 'run', 'closed', 'status', 'basis', 'boundaries',
+  'missingOrdinals', 'excluded', 'awaitingOrdinal', 'finalOrdinal',
+];
+
+function validateVolumeBase(value, extraKeys = []) {
+  fields(value, DESCRIPTOR_KEYS, extraKeys);
+  check(value.schema === 1 && value.mode === 'multi-volume', '卷依据版本或模式无效');
+  identifier(value.run, '演练编号');
+  check(typeof value.closed === 'boolean', '卷签收状态无效');
+  check(VOLUME_STATUSES.has(value.status), '卷连续状态无效');
+  list(value.basis, '依据卷', volumeBasisRow, 10000);
+  list(value.boundaries, '卷衔接', volumeBoundaryRow, 10000);
+  list(value.missingOrdinals, '缺失卷号', ordinal => integer(ordinal, '缺失卷号', 1, 10000), 10000);
+  list(value.excluded, '未采用卷', volumeExcludedRow, 10000);
+  integer(value.awaitingOrdinal, '等待卷号', 1, 10001);
+  if (value.finalOrdinal !== null) {
+    integer(value.finalOrdinal, '末卷号', 1, 10000);
+  }
+  return value;
+}
+
+export function validateVolumeDescriptor(value) {
+  return validateVolumeBase(value);
+}
+
+function validateVolumeReportBlock(value, maxSeq) {
+  if (value.mode === 'single-file') {
+    fields(value, ['schema', 'mode']);
+    check(value.schema === 1, '单文件卷依据版本无效');
+    return value;
+  }
+  validateVolumeBase(value, ['pendingContinuations', 'crossVolumeProbes']);
+  list(value.pendingContinuations, '待接续归属', row => pendingRow(row, maxSeq), maxSeq);
+  list(value.crossVolumeProbes, '跨卷归属', row => crossRow(row, maxSeq), 10000);
+  return value;
+}
+
 export function validateReportShape(report) {
-  fields(report, ['schema', 'run', 'capture', 'images', 'policy', 'verdict', 'outsidePolicyProbes', 'lostRecords', 'stages']);
+  fields(report, ['schema', 'run', 'capture', 'images', 'policy', 'verdict', 'outsidePolicyProbes', 'lostRecords', 'stages'], ['volumes']);
   check(report.schema === 1, '归档报告版本无效');
   identifier(report.run, '演练编号');
   fields(report.capture, mandatoryTraceFields);
@@ -121,7 +243,10 @@ export function validateReportShape(report) {
   verdict(report.verdict);
   integer(report.outsidePolicyProbes, '范围外探针数', 0, maxSeq);
   integer(report.lostRecords, '丢失记录数');
-  const stages = list(report.stages, '归档阶段', row => stageRecord(row, maxSeq), 128, 1);
+  const stages = list(report.stages, '归档阶段', row => stageRecord(row, maxSeq), 128, 0);
   unique(stages, row => row.process + '/' + row.phase, '覆盖阶段');
+  if (report.volumes !== undefined) {
+    validateVolumeReportBlock(report.volumes, maxSeq);
+  }
   return report;
 }
